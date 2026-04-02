@@ -134,7 +134,7 @@ class FeederManager:
         kapis = self.server.lookup_component('klippy_apis')
         try:
             await kapis.subscribe_objects({"print_stats": ["state"]})
-            logging.info("FeederManager: Subscribed to print_stats")
+            logging.debug("FeederManager: Subscribed to print_stats")
         except Exception as e:
             logging.error(f"FeederManager: Failed to subscribe print_stats: {e}")
 
@@ -202,7 +202,7 @@ class FeederManager:
         命令格式: [命令码, 挤出机ID, 0, 0, 0, 0, 0, 0]
         """
         if not self.connected:
-            logging.warning(f"FeederManager: Cannot send print state - not connected")
+            logging.debug("FeederManager: Cannot send print state - not connected")
             return
 
         cmd_names = {
@@ -216,7 +216,10 @@ class FeederManager:
 
         data = bytes([cmd, extruder_id, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
         self._send_can_message(CAN_ID_COMMAND, data)
-        logging.info(f"FeederManager: >>> PRINT_STATE [{cmd_names.get(cmd, hex(cmd))}] extruder={extruder_id}")
+        logging.debug(
+            f"FeederManager: >>> PRINT_STATE [{cmd_names.get(cmd, hex(cmd))}] "
+            f"extruder={extruder_id}"
+        )
 
     def _connect_can(self) -> bool:
         try:
@@ -309,7 +312,7 @@ class FeederManager:
             self._head2_runout_timer = None
             self._head2_runout_deadline = 0.0
         timer.cancel()
-        logging.info(
+        logging.debug(
             "FeederManager: Cancelled head2 runout pause timer (%s)",
             reason
         )
@@ -376,13 +379,13 @@ class FeederManager:
 
     async def _pause_print_due_to_head2_runout(self):
         if self.print_state != "printing":
-            logging.info(
+            logging.debug(
                 "FeederManager: Skip head2 runout pause, print state is %s",
                 self.print_state
             )
             return "skipped"
         if not self._head2_has_known_runout():
-            logging.info(
+            logging.debug(
                 "FeederManager: Skip head2 runout pause, filament already restored"
             )
             return "skipped"
@@ -392,24 +395,24 @@ class FeederManager:
     def _send_handshake(self) -> None:
         data = bytes([0x01, 0xF0, 0x10, 0x00, 0x00, 0x06, 0x01, 0x05])
         self._send_can_message(CAN_ID_HANDSHAKE_REQ, data)
-        logging.info("FeederManager: Handshake sent")
+        logging.debug("FeederManager: Handshake sent")
 
     def _send_can_message(self, can_id: int, data: bytes) -> None:
         if not self.bus:
-            logging.warning("FeederManager: TX failed - bus not connected")
+            logging.debug("FeederManager: TX failed - bus not connected")
             return
         try:
             import can
             msg = can.Message(arbitration_id=can_id, data=data, is_extended_id=False)
             self.bus.send(msg)
             hex_str = ' '.join(f'{b:02X}' for b in data)
-            logging.info(f"FeederManager: TX [0x{can_id:03X}] {hex_str}")
+            logging.debug(f"FeederManager: TX [0x{can_id:03X}] {hex_str}")
         except Exception as e:
             logging.error(f"FeederManager: CAN send error: {e}")
 
     def _can_reader_thread(self) -> None:
         """CAN消息读取线程"""
-        logging.info("FeederManager: CAN reader thread started")
+        logging.debug("FeederManager: CAN reader thread started")
         while self.running:
             try:
                 if not self.bus:
@@ -424,7 +427,7 @@ class FeederManager:
                 logging.error(f"FeederManager: CAN reader error: {e}")
                 time.sleep(1)
 
-        logging.info("FeederManager: CAN reader thread stopped")
+        logging.debug("FeederManager: CAN reader thread stopped")
 
     def _process_can_message(self, msg) -> None:
         can_id = msg.arbitration_id
@@ -452,8 +455,8 @@ class FeederManager:
             was_connected = self.connected
             self.connected = True
             self.status["connected"] = True
-            logging.info(f"FeederManager: <<< HEARTBEAT [{hex_str}]")
-            logging.info(f"    响应码=0x05, 连接正常")
+            logging.debug(f"FeederManager: <<< HEARTBEAT [{hex_str}]")
+            logging.debug("    response_code=0x05, connection healthy")
             if not was_connected:
                 self._notify_status_update()  # 连接状态变化时通知
 
@@ -464,18 +467,34 @@ class FeederManager:
             valve_mode = data[3]
             all_modes = data[4]
             open_result = data[5]
-            valve_names = ["料箱阀", "干燥箱阀", "中间料管阀", "回吹阀"]
-            mode_names = {0: "自动", 1: "手动"}
-            result_names = {0: "成功", 1: "气压低", 2: "无效ID", 3: "冷却中"}
+            valve_names = [
+                "hopper valve",
+                "dryer valve",
+                "intermediate tube valve",
+                "blowback valve",
+            ]
+            mode_names = {0: "auto", 1: "manual"}
+            result_names = {
+                0: "success",
+                1: "low pressure",
+                2: "invalid id",
+                3: "cooling down",
+            }
 
             if valve_id < 4:
                 self.status["valves"][valve_id] = valve_state
                 self.status["valve_modes"][valve_id] = valve_mode
 
-            logging.info(f"FeederManager: <<< VALVE_STATUS [{hex_str}]")
-            logging.info(f"    阀门ID={valve_id} ({valve_names[valve_id] if valve_id < 4 else '未知'})")
-            logging.info(f"    状态={'打开' if valve_state else '关闭'}, 模式={mode_names.get(valve_mode, valve_mode)}")
-            logging.info(f"    操作结果={result_names.get(open_result, open_result)}")
+            logging.debug(f"FeederManager: <<< VALVE_STATUS [{hex_str}]")
+            logging.debug(
+                f"    valve_id={valve_id} "
+                f"({valve_names[valve_id] if valve_id < 4 else 'unknown'})"
+            )
+            logging.debug(
+                f"    state={'open' if valve_state else 'closed'}, "
+                f"mode={mode_names.get(valve_mode, valve_mode)}"
+            )
+            logging.debug(f"    result={result_names.get(open_result, open_result)}")
             self._notify_status_update()
 
         elif code == RSP_GENERAL_STATUS and len(data) >= 4:
@@ -490,11 +509,25 @@ class FeederManager:
                 self._filament_valid[i] = True
             self.status["run_mode"] = run_mode
 
-            mode_names = {0: "自动", 1: "手动"}
-            logging.info(f"FeederManager: <<< GENERAL_STATUS [{hex_str}]")
-            logging.info(f"    阀门状态位=0x{valve_bits:02X}: 料箱={'开' if valve_bits & 1 else '关'}, 干燥箱={'开' if valve_bits & 2 else '关'}, 中间料管={'开' if valve_bits & 4 else '关'}, 回吹={'开' if valve_bits & 8 else '关'}")
-            logging.info(f"    耗材状态位=0x{filament_bits:02X}: X1(干燥箱)={'有' if filament_bits & 1 else '无'}, X2(打印头1)={'有' if filament_bits & 2 else '无'}, X3(打印头2)={'有' if filament_bits & 4 else '无'}")
-            logging.info(f"    运行模式=0x{run_mode:02X} ({mode_names.get(run_mode, '未知')})")
+            mode_names = {0: "auto", 1: "manual"}
+            logging.debug(f"FeederManager: <<< GENERAL_STATUS [{hex_str}]")
+            logging.debug(
+                f"    valve_bits=0x{valve_bits:02X}: "
+                f"hopper={'open' if valve_bits & 1 else 'closed'}, "
+                f"dryer={'open' if valve_bits & 2 else 'closed'}, "
+                f"intermediate_tube={'open' if valve_bits & 4 else 'closed'}, "
+                f"blowback={'open' if valve_bits & 8 else 'closed'}"
+            )
+            logging.debug(
+                f"    filament_bits=0x{filament_bits:02X}: "
+                f"X1(dryer)={'present' if filament_bits & 1 else 'missing'}, "
+                f"X2(toolhead 1)={'present' if filament_bits & 2 else 'missing'}, "
+                f"X3(toolhead 2)={'present' if filament_bits & 4 else 'missing'}"
+            )
+            logging.debug(
+                f"    run_mode=0x{run_mode:02X} "
+                f"({mode_names.get(run_mode, 'unknown')})"
+            )
             self._update_head2_runout_pause_monitor()
             self._notify_status_update()
 
@@ -507,11 +540,17 @@ class FeederManager:
             self.status["filament"][2] = bool(x3)
             self._filament_valid = [True, True, True]
 
-            logging.info(f"FeederManager: <<< FILAMENT_STATUS [{hex_str}]")
-            logging.info(f"    全部位=0x{all_bits:02X}")
-            logging.info(f"    X1(干燥箱)={x1} ({'有料' if x1 else '无料'})")
-            logging.info(f"    X2(打印头1)={x2} ({'有料' if x2 else '无料'})")
-            logging.info(f"    X3(打印头2)={x3} ({'有料' if x3 else '无料'})")
+            logging.debug(f"FeederManager: <<< FILAMENT_STATUS [{hex_str}]")
+            logging.debug(f"    sensor_bits=0x{all_bits:02X}")
+            logging.debug(
+                f"    X1(dryer)={x1} ({'present' if x1 else 'missing'})"
+            )
+            logging.debug(
+                f"    X2(toolhead 1)={x2} ({'present' if x2 else 'missing'})"
+            )
+            logging.debug(
+                f"    X3(toolhead 2)={x3} ({'present' if x3 else 'missing'})"
+            )
             self._update_head2_runout_pause_monitor()
             self._notify_status_update()
 
@@ -524,13 +563,17 @@ class FeederManager:
             self.status["pressure"] = raw_pressure // 10  # kPa
             pressure_mpa = self.status["pressure"] / 1000.0
 
-            logging.info(f"FeederManager: <<< PRESSURE [{hex_str}]")
-            logging.info(f"    有效标志={valid} ({'有效' if valid else '无效'})")
-            logging.info(f"    ADC原始值={adc_value}")
-            logging.info(f"    气压原始值={raw_pressure} (单位: kPa×10)")
-            logging.info(f"    气压={self.status['pressure']} kPa = {pressure_mpa:.3f} MPa")
+            logging.debug(f"FeederManager: <<< PRESSURE [{hex_str}]")
+            logging.debug(f"    valid_flag={valid} ({'valid' if valid else 'invalid'})")
+            logging.debug(f"    adc_raw={adc_value}")
+            logging.debug(f"    pressure_raw={raw_pressure} (unit: kPa x 10)")
+            logging.debug(
+                f"    pressure={self.status['pressure']} kPa = {pressure_mpa:.3f} MPa"
+            )
             if pressure_mpa < 0.4:
-                logging.warning(f"    ⚠️ 气压过低! 最小要求: 0.4 MPa")
+                logging.warning(
+                    "FeederManager: Pressure too low, minimum required: 0.4 MPa"
+                )
             self._notify_status_update()
 
         elif code == RSP_ULTRASONIC and len(data) >= 8:
@@ -548,10 +591,20 @@ class FeederManager:
                 dryer_level if dryer_level != 0xFF else 0
             ]
 
-            logging.info(f"FeederManager: <<< ULTRASONIC [{hex_str}]")
-            logging.info(f"    有效标志=0x{valid:02X}: 料斗={'有效' if valid & 1 else '无效'}, 干燥箱={'有效' if valid & 2 else '无效'}")
-            logging.info(f"    料斗: 距离={hopper_dist}mm, 余量={hopper_level if hopper_level != 0xFF else '无效'}%")
-            logging.info(f"    干燥箱: 距离={dryer_dist}mm, 余量={dryer_level if dryer_level != 0xFF else '无效'}%")
+            logging.debug(f"FeederManager: <<< ULTRASONIC [{hex_str}]")
+            logging.debug(
+                f"    valid_mask=0x{valid:02X}: "
+                f"hopper={'valid' if valid & 1 else 'invalid'}, "
+                f"dryer={'valid' if valid & 2 else 'invalid'}"
+            )
+            logging.debug(
+                f"    hopper: distance={hopper_dist}mm, "
+                f"level={hopper_level if hopper_level != 0xFF else 'invalid'}%"
+            )
+            logging.debug(
+                f"    dryer: distance={dryer_dist}mm, "
+                f"level={dryer_level if dryer_level != 0xFF else 'invalid'}%"
+            )
             self._notify_status_update()
 
         elif code == NOTIFY_FILAMENT_RUNOUT and len(data) >= 5:
@@ -562,10 +615,13 @@ class FeederManager:
             if channel < 3:
                 self.status["filament"][channel] = False
                 self._filament_valid[channel] = True
-            channel_names = ["X1(干燥箱)", "X2(打印头1)", "X3(打印头2)"]
-            logging.warning(f"FeederManager: <<< ⚠️ FILAMENT_RUNOUT [{hex_str}]")
-            logging.warning(f"    通道={channel} ({channel_names[channel] if channel < 3 else '未知'})")
-            logging.warning(f"    挤出机ID={extruder}, 状态={status}")
+            channel_names = ["X1(dryer)", "X2(toolhead 1)", "X3(toolhead 2)"]
+            logging.warning(f"FeederManager: <<< FILAMENT_RUNOUT [{hex_str}]")
+            logging.warning(
+                f"    channel={channel} "
+                f"({channel_names[channel] if channel < 3 else 'unknown'})"
+            )
+            logging.warning(f"    extruder_id={extruder}, status={status}")
 
             if channel == HEAD2_RUNOUT_CHANNEL:
                 self._update_head2_runout_pause_monitor()
@@ -575,35 +631,47 @@ class FeederManager:
             # 低材料警告 [0x1B, 容器ID, 百分比, 0, 0, 0, 0, 0]
             container = data[1]
             percent = data[2]
-            container_names = ["料斗", "干燥箱"]
-            logging.warning(f"FeederManager: <<< ⚠️ LOW_MATERIAL [{hex_str}]")
-            logging.warning(f"    容器={container} ({container_names[container] if container < 2 else '未知'})")
-            logging.warning(f"    余量={percent}%")
+            container_names = ["hopper", "dryer"]
+            logging.warning(f"FeederManager: <<< LOW_MATERIAL [{hex_str}]")
+            logging.warning(
+                f"    container={container} "
+                f"({container_names[container] if container < 2 else 'unknown'})"
+            )
+            logging.warning(f"    level={percent}%")
 
         elif code == NOTIFY_PRESSURE_FAULT and len(data) >= 2:
             # 气压故障 [0x1C, 故障码, 超时计数, 0, 0, 0, 0, 0]
             fault_code = data[1] if len(data) > 1 else 0
             timeout_count = data[2] if len(data) > 2 else 0
-            fault_names = {0: "气压超时", 1: "压缩机错误"}
-            logging.error(f"FeederManager: <<< ❌ PRESSURE_FAULT [{hex_str}]")
-            logging.error(f"    故障码={fault_code} ({fault_names.get(fault_code, '未知')})")
-            logging.error(f"    超时计数={timeout_count}")
+            fault_names = {0: "pressure timeout", 1: "compressor error"}
+            logging.error(f"FeederManager: <<< PRESSURE_FAULT [{hex_str}]")
+            logging.error(
+                f"    fault_code={fault_code} "
+                f"({fault_names.get(fault_code, 'unknown')})"
+            )
+            logging.error(f"    timeout_count={timeout_count}")
 
         elif code == NOTIFY_FEED_FAILED and len(data) >= 3:
             # 送料失败 [0x1D, 来源ID, 失败计数, 0, 0, 0, 0, 0]
             source = data[1]
             count = data[2]
-            source_names = {0: "中间料管→打印头1", 1: "干燥箱→中间料管", 2: "料箱→干燥箱"}
-            logging.error(f"FeederManager: <<< ❌ FEED_FAILED [{hex_str}]")
-            logging.error(f"    来源={source} ({source_names.get(source, '未知')})")
-            logging.error(f"    失败次数={count}")
+            source_names = {
+                0: "intermediate tube -> toolhead 1",
+                1: "dryer -> intermediate tube",
+                2: "hopper -> dryer",
+            }
+            logging.error(f"FeederManager: <<< FEED_FAILED [{hex_str}]")
+            logging.error(
+                f"    source={source} ({source_names.get(source, 'unknown')})"
+            )
+            logging.error(f"    failure_count={count}")
 
         else:
-            logging.info(f"FeederManager: <<< UNKNOWN [0x{code:02X}] [{hex_str}]")
+            logging.debug(f"FeederManager: <<< UNKNOWN [0x{code:02X}] [{hex_str}]")
 
     def _heartbeat_thread(self) -> None:
         """心跳线程"""
-        logging.info("FeederManager: Heartbeat thread started")
+        logging.debug("FeederManager: Heartbeat thread started")
         while self.running:
             try:
                 time.sleep(5)
@@ -620,7 +688,7 @@ class FeederManager:
             except Exception as e:
                 logging.error(f"FeederManager: Heartbeat error: {e}")
 
-        logging.info("FeederManager: Heartbeat thread stopped")
+        logging.debug("FeederManager: Heartbeat thread stopped")
 
     def _notify_status_update(self) -> None:
         """发送状态更新通知给所有订阅者"""
