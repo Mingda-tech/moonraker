@@ -24,7 +24,9 @@ from typing import (
 )
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
+    from ..common import UserInfo
     from .klippy_connection import KlippyConnection as Klippy
+    from .ai_detection import AIDetection
     Subscription = Dict[str, Optional[List[Any]]]
     SubCallback = Callable[[Dict[str, Dict[str, Any]], float], Optional[Coroutine]]
     _T = TypeVar("_T")
@@ -127,18 +129,56 @@ class KlippyAPI(APITransport):
         self,
         filename: str,
         wait_klippy_started: bool = False,
-        user: Optional[Dict[str, Any]] = None
+        user: Optional[UserInfo] = None
     ) -> str:
         # WARNING: Do not call this method from within the following
         # event handlers when "wait_klippy_started" is set to True:
         # klippy_identified, klippy_started, klippy_ready, klippy_disconnect
-        # Doing so will result in "wait_started" blocking for the specifed
+        # Doing so will result in "wait_started" blocking for the specified
         # timeout (default 20s) and returning False.
         # XXX - validate that file is on disk
         if filename[0] == '/':
             filename = filename[1:]
         # Escape existing double quotes in the file name
         filename = filename.replace("\"", "\\\"")
+        ai_detection: Optional[AIDetection]
+        ai_detection = self.server.lookup_component("ai_detection", None)
+        if (
+            ai_detection is not None and
+            ai_detection.should_run_pre_print_check("foreignBody")
+        ):
+            logging.info(
+                "Running AI pre-print foreign body check before starting %s",
+                filename
+            )
+            check_result = await ai_detection.run_pre_print_check(
+                "foreignBody"
+            )
+            if not check_result.get("success", False):
+                if check_result.get("pre_print_skipped", False):
+                    logging.warning(
+                        "AI pre-print foreign body check skipped for %s: %s",
+                        filename,
+                        check_result.get("error", "unknown error")
+                    )
+                else:
+                    raise self.server.error(
+                        "AI pre-print foreign body check failed: "
+                        f"{check_result.get('error', 'unknown error')}",
+                        503
+                    )
+            if check_result.get("pre_print_blocked", False):
+                detected_names = ", ".join(
+                    detection.get("class_name", "unknown")
+                    for detection in check_result.get(
+                        "blocking_detections", []
+                    )
+                ) or "foreignBody"
+                raise self.server.error(
+                    "AI pre-print foreign body check blocked print start: "
+                    f"{detected_names}",
+                    409
+                )
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
         if wait_klippy_started:
             await self.klippy.wait_started()
@@ -177,7 +217,7 @@ class KlippyAPI(APITransport):
         # WARNING: Do not call this method from within the following
         # event handlers when "wait_klippy_started" is set to True:
         # klippy_identified, klippy_started, klippy_ready, klippy_disconnect
-        # Doing so will result in "wait_started" blocking for the specifed
+        # Doing so will result in "wait_started" blocking for the specified
         # timeout (default 20s) and returning False.
         if wait_klippy_started:
             await self.klippy.wait_started()
@@ -265,12 +305,15 @@ class KlippyAPI(APITransport):
         objects: Mapping[str, Optional[List[str]]],
         transport: APITransport,
         default: Union[Sentinel, _T] = Sentinel.MISSING,
+        full_response: bool = False
     ) -> Union[_T, Dict[str, Any]]:
         params = {"objects": dict(objects)}
         result = await self._send_klippy_request(
             SUBSCRIPTION_ENDPOINT, params, default, transport
         )
         if isinstance(result, dict) and "status" in result:
+            if full_response:
+                return result
             return result["status"]
         if default is not Sentinel.MISSING:
             return default
