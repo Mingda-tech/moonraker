@@ -563,6 +563,33 @@ class AIDetection:
             return
         fut.set_result(result)
 
+    def _get_detection_error_message(
+        self, result: Dict[str, Any]
+    ) -> Optional[str]:
+        if result.get("success", True) is not False:
+            return None
+        error = (
+            result.get("error") or
+            result.get("message") or
+            result.get("last_error") or
+            result.get("service_error")
+        )
+        if error is None:
+            return None
+        defect_type = (
+            result.get("model_name") or
+            result.get("defect_type") or
+            "unknown"
+        )
+        return f"AI Detection Error [{defect_type}]: {error}"
+
+    def _notify_detection_error(self, result: Dict[str, Any]) -> None:
+        message = self._get_detection_error_message(result)
+        if message is None:
+            return
+        logging.warning(message)
+        self.server.send_event("server:gcode_response", message)
+
     async def _publish_detection_result(
         self, result: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -582,6 +609,7 @@ class AIDetection:
         self.server.send_event(
             "ai_detection:detection_complete", result
         )
+        self._notify_detection_error(result)
         if result.get("has_defect", False):
             await self._handle_defect_detected(result)
         self._resolve_pending_request(result)
