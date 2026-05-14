@@ -37,7 +37,8 @@ DB_NAMESPACE = "ai_detection"
 # Internal timeout when waiting for macro-linked detection results
 DETECTION_REQUEST_TIMEOUT = 90.0
 ERROR_CODE_SERVICE_UNAVAILABLE = "service_unavailable"
-FIRST_LAYER_PREPARE_TIMEOUT = 600.0
+DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS = 1
+SCHEDULER_BUSY_RETRY_DELAY = 10.0
 
 # Supported defect types
 SUPPORTED_DEFECT_TYPES = [
@@ -50,15 +51,11 @@ SUPPORTED_DEFECT_TYPES = [
 ]
 
 PRE_PRINT_ONLY_DEFECT_TYPES = {"foreignBody"}
-TIME_SCHEDULE_DISABLED_DEFECT_TYPES = PRE_PRINT_ONLY_DEFECT_TYPES.union({
-    "warphead"
-})
 
 TRIGGER_SOURCE_API = "api"
 TRIGGER_SOURCE_MANUAL = "manual"
 TRIGGER_SOURCE_SCHEDULER = "scheduler"
 TRIGGER_SOURCE_PRE_PRINT = "pre_print"
-TRIGGER_SOURCE_LAYER_CHANGE = "layer_change"
 TRIGGER_SOURCE_FIRST_LAYER_SCAN = "first_layer_scan"
 FIRST_LAYER_SCAN_DEFECT_TYPE = "tooLessAndTooMuch"
 
@@ -100,11 +97,12 @@ class AIDetection:
         self._print_state: str = "standby"
         self._dispatch_request_id: Optional[str] = None
         self._current_detection: Optional[Dict[str, Any]] = None
+        self._consecutive_defect_counts: Dict[str, int] = {
+            defect_type: 0
+            for defect_type in SUPPORTED_DEFECT_TYPES
+        }
         self._first_layer_scan_task: Optional[asyncio.Task] = None
         self._first_layer_scan_stop: Optional[asyncio.Event] = None
-        self._first_layer_scan_prepare_futures: Dict[
-            str, asyncio.Future
-        ] = {}
         self._first_layer_scan_state: Dict[str, Any] = {
             "active": False,
             "phase": "idle",
@@ -181,10 +179,6 @@ class AIDetection:
             "ai_first_layer_scan_start",
             self._remote_first_layer_scan_start
         )
-        self.server.register_remote_method(
-            "ai_first_layer_scan_prepared",
-            self._remote_first_layer_scan_prepared
-        )
 
         # Register event handlers
         self.server.register_event_handler(
@@ -216,37 +210,43 @@ class AIDetection:
                 "confidence_threshold": 0.7,
                 "detection_interval": 30.0,
                 "scheduled": True,
+                "pause_consecutive_detections": 3,
             },
             "warphead": {
                 "enabled": True,
                 "confidence_threshold": 0.7,
                 "detection_interval": 300.0,
                 "scheduled": False,
+                "pause_consecutive_detections": 1,
             },
             "tooLessAndTooMuch": {
                 "enabled": True,
                 "confidence_threshold": 0.7,
                 "detection_interval": 60.0,
                 "scheduled": False,
+                "pause_consecutive_detections": 1,
                 "blocking_classes": ["tooLess", "tooMuch"],
             },
             "warpEdgesAndNonStick": {
                 "enabled": True,
                 "confidence_threshold": 0.7,
                 "detection_interval": 300.0,
-                "scheduled": True,
+                "scheduled": False,
+                "pause_consecutive_detections": 1,
             },
             "foreignBody": {
                 "enabled": True,
                 "confidence_threshold": 0.7,
                 "detection_interval": 99999.0,
                 "scheduled": False,
+                "pause_consecutive_detections": 1,
             },
             "coco80": {
                 "enabled": False,
                 "confidence_threshold": 0.5,
                 "detection_interval": 300.0,
                 "scheduled": False,
+                "pause_consecutive_detections": 1,
             }
         }
 
@@ -325,7 +325,7 @@ class AIDetection:
         """Normalize persisted category state for special scheduling rules."""
         for cat_name, cat_settings in self.categories.items():
             if (
-                cat_name in TIME_SCHEDULE_DISABLED_DEFECT_TYPES and
+                cat_name in PRE_PRINT_ONLY_DEFECT_TYPES and
                 cat_settings.get("scheduled", False)
             ):
                 logging.info(
@@ -354,6 +354,13 @@ class AIDetection:
                 cat_settings["scheduled"] = default_cat.get(
                     "scheduled", False
                 )
+            if "pause_consecutive_detections" not in cat_settings:
+                cat_settings["pause_consecutive_detections"] = (
+                    default_cat.get(
+                        "pause_consecutive_detections",
+                        DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS
+                    )
+                )
             if (
                 "blocking_classes" not in cat_settings and
                 "blocking_classes" in default_cat
@@ -379,10 +386,17 @@ class AIDetection:
         return normalized or default
 
     def _build_runtime_snapshot(self) -> Dict[str, Dict[str, Any]]:
-        return {
-            defect_type: dict(runtime)
-            for defect_type, runtime in self._runtime_state.items()
-        }
+        snapshot = {}
+        for defect_type, runtime in self._runtime_state.items():
+            category_runtime = dict(runtime)
+            category_runtime["consecutive_defects"] = (
+                self._consecutive_defect_counts.get(defect_type, 0)
+            )
+            category_runtime["pause_consecutive_detections"] = (
+                self._get_pause_consecutive_requirement(defect_type)
+            )
+            snapshot[defect_type] = category_runtime
+        return snapshot
 
     def _build_status_payload(
         self,
@@ -497,7 +511,6 @@ class AIDetection:
         trigger_source: str = TRIGGER_SOURCE_API,
         busy: bool = False,
         error_code: Optional[str] = None,
-        http_status: Optional[int] = None,
     ) -> Dict[str, Any]:
         result = {
             "success": False,
@@ -514,44 +527,6 @@ class AIDetection:
             result["busy"] = True
         if error_code is not None:
             result["error_code"] = error_code
-        if http_status is not None:
-            result["http_status"] = http_status
-        return result
-
-    def _normalize_service_detection_result(
-        self,
-        result: Dict[str, Any],
-        defect_type: str,
-        request_id: Optional[str],
-        trigger_source: str,
-        *,
-        http_status: Optional[int] = None,
-        fallback_error: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        result = dict(result)
-        result["timestamp"] = time.time()
-        result["request_id"] = request_id
-        result["trigger_source"] = trigger_source
-        result.setdefault("model_name", defect_type)
-        result.setdefault("defect_type", defect_type)
-        if http_status is not None:
-            result["http_status"] = http_status
-
-        if result.get("success", True) is not False:
-            return result
-
-        service_error = result.get("error")
-        message = result.get("message")
-        last_error = result.get("last_error")
-        if service_error:
-            result.setdefault("service_error", service_error)
-            result.setdefault("error_code", service_error)
-        error_msg = message or last_error or service_error or fallback_error
-        if error_msg is None and http_status is not None:
-            error_msg = f"Detection failed with HTTP {http_status}"
-        if error_msg is None:
-            error_msg = "AI detection failed"
-        result["error"] = str(error_msg)
         return result
 
     def _resolve_pending_request(self, result: Dict[str, Any]) -> None:
@@ -562,33 +537,6 @@ class AIDetection:
         if fut is None or fut.done():
             return
         fut.set_result(result)
-
-    def _get_detection_error_message(
-        self, result: Dict[str, Any]
-    ) -> Optional[str]:
-        if result.get("success", True) is not False:
-            return None
-        error = (
-            result.get("error") or
-            result.get("message") or
-            result.get("last_error") or
-            result.get("service_error")
-        )
-        if error is None:
-            return None
-        defect_type = (
-            result.get("model_name") or
-            result.get("defect_type") or
-            "unknown"
-        )
-        return f"AI Detection Error [{defect_type}]: {error}"
-
-    def _notify_detection_error(self, result: Dict[str, Any]) -> None:
-        message = self._get_detection_error_message(result)
-        if message is None:
-            return
-        logging.warning(message)
-        self.server.send_event("server:gcode_response", message)
 
     async def _publish_detection_result(
         self, result: Dict[str, Any]
@@ -609,9 +557,7 @@ class AIDetection:
         self.server.send_event(
             "ai_detection:detection_complete", result
         )
-        self._notify_detection_error(result)
-        if result.get("has_defect", False):
-            await self._handle_defect_detected(result)
+        await self._handle_defect_detected(result)
         self._resolve_pending_request(result)
         return result
 
@@ -626,6 +572,7 @@ class AIDetection:
 
     def _on_klippy_disconnect(self) -> None:
         self._print_state = "disconnected"
+        self._reset_all_consecutive_defect_counts()
         self._stop_scheduler("klippy_disconnect")
         self._cancel_first_layer_scan("klippy_disconnect")
 
@@ -646,6 +593,7 @@ class AIDetection:
         ):
             self._stop_scheduler(f"job_{job_event}")
             if job_event.finished or job_event == JobEvent.STANDBY:
+                self._reset_all_consecutive_defect_counts()
                 self._cancel_first_layer_scan(f"job_{job_event}")
             return
         self._send_status_changed(f"job_{job_event}")
@@ -654,7 +602,7 @@ class AIDetection:
         category_settings = self.categories.get(defect_type, {})
         return bool(
             self.enabled and
-            defect_type not in TIME_SCHEDULE_DISABLED_DEFECT_TYPES and
+            defect_type not in PRE_PRINT_ONLY_DEFECT_TYPES and
             category_settings.get("enabled", False) and
             category_settings.get("scheduled", False)
         )
@@ -722,14 +670,23 @@ class AIDetection:
         result = await self._trigger_macro_detection(
             defect_type, TRIGGER_SOURCE_SCHEDULER
         )
-        if not result.get("success", False):
+        next_delay = None
+        if result.get("busy") and result.get("suppressed"):
+            next_delay = SCHEDULER_BUSY_RETRY_DELAY
+            logging.info(
+                "AI Detection scheduler delayed %s for %.1fs: %s",
+                defect_type,
+                next_delay,
+                result.get("error", "detection already in progress")
+            )
+        elif not result.get("success", False):
             logging.warning(
                 "AI Detection scheduler run failed for %s: %s",
                 defect_type,
                 result.get("error", "unknown error")
             )
         if self._scheduler_active and self._is_printing():
-            self._schedule_next_detection(defect_type)
+            self._schedule_next_detection(defect_type, next_delay)
             self._send_status_changed("scheduler_rescheduled")
 
     def _cancel_first_layer_scan(self, reason: str) -> None:
@@ -1047,7 +1004,19 @@ class AIDetection:
                     trigger_source=trigger_source,
                 )
             )
-        if self._current_detection is not None or self._dispatch_request_id is not None:
+        if (
+            self._current_detection is not None or
+            self._dispatch_request_id is not None
+        ):
+            if trigger_source == TRIGGER_SOURCE_SCHEDULER:
+                result = self._build_error_result(
+                    defect_type,
+                    "Another AI detection request is already in progress",
+                    trigger_source=trigger_source,
+                    busy=True,
+                )
+                result["suppressed"] = True
+                return result
             return await self._publish_detection_result(
                 self._build_error_result(
                     defect_type,
@@ -1120,70 +1089,6 @@ class AIDetection:
             self._run_first_layer_scan(params)
         )
 
-    def _remote_first_layer_scan_prepared(
-        self, request_id: Optional[str] = None
-    ) -> None:
-        """Called by Klipper after first layer scan preparation completes."""
-        request_id = str(request_id or "").strip()
-        if not request_id:
-            logging.warning(
-                "AI first layer scan prepared signal ignored: "
-                "missing request_id"
-            )
-            return
-        fut = self._first_layer_scan_prepare_futures.get(request_id)
-        if fut is None or fut.done():
-            logging.debug(
-                "AI first layer scan prepared signal ignored: "
-                "no waiter for %s",
-                request_id
-            )
-            return
-        fut.set_result(True)
-
-    async def _wait_first_layer_scan_prepared(
-        self, request_id: str, fut: asyncio.Future
-    ) -> None:
-        try:
-            await asyncio.wait_for(fut, timeout=FIRST_LAYER_PREPARE_TIMEOUT)
-        except asyncio.TimeoutError as e:
-            raise TimeoutError(
-                "Timed out waiting for first layer scan preparation"
-            ) from e
-
-    async def _wait_for_warphead_detection_before_first_layer_scan(
-        self
-    ) -> bool:
-        current = self._current_detection
-        if current is None:
-            return True
-        if current.get("defect_type") != "warphead":
-            return True
-        if current.get("trigger_source") != TRIGGER_SOURCE_LAYER_CHANGE:
-            return True
-
-        request_id = current.get("request_id")
-        if request_id is None:
-            return True
-
-        logging.info(
-            "AI first layer scan waiting for warphead detection %s",
-            request_id
-        )
-        start_time = time.time()
-        while True:
-            current = self._current_detection
-            if current is None or current.get("request_id") != request_id:
-                return True
-            if time.time() - start_time >= DETECTION_REQUEST_TIMEOUT:
-                logging.warning(
-                    "AI first layer scan skipped: warphead detection %s "
-                    "did not finish in time",
-                    request_id
-                )
-                return False
-            await asyncio.sleep(0.1)
-
     async def _first_layer_scan_detection_loop(
         self,
         defect_type: str,
@@ -1203,10 +1108,6 @@ class AIDetection:
             )
             self._first_layer_scan_state["detections_run"] = detection_index
             self._first_layer_scan_state["last_detection"] = result
-            if result.get("last_error"):
-                self._first_layer_scan_state["last_error"] = result.get(
-                    "last_error"
-                )
 
             high_conf = self._get_high_confidence_detections(result)
             if high_conf:
@@ -1221,11 +1122,8 @@ class AIDetection:
                 "busy", False
             ):
                 self._first_layer_scan_state["stop_reason"] = "error"
-                self._first_layer_scan_state["last_error"] = (
-                    result.get("error") or
-                    result.get("message") or
-                    result.get("last_error") or
-                    "AI detection failed"
+                self._first_layer_scan_state["last_error"] = result.get(
+                    "error", "AI detection failed"
                 )
                 stop_event.set()
                 return
@@ -1240,7 +1138,6 @@ class AIDetection:
         request_id = self._generate_request_id()
         self._reset_first_layer_scan_state(request_id, params)
         self._first_layer_scan_stop = asyncio.Event()
-        self._first_layer_scan_state["phase"] = "waiting_for_detection"
         self._send_status_changed("first_layer_scan_started")
 
         defect_type = str(
@@ -1250,13 +1147,6 @@ class AIDetection:
         pause_started = False
 
         try:
-            if not await self._wait_for_warphead_detection_before_first_layer_scan():
-                self._finish_first_layer_scan_state(
-                    "skipped", "pending_warphead_timeout"
-                )
-                return
-            self._first_layer_scan_state["phase"] = "starting"
-
             if defect_type not in SUPPORTED_DEFECT_TYPES:
                 self._first_layer_scan_state["last_error"] = (
                     f"Unsupported defect type: {defect_type}"
@@ -1303,13 +1193,7 @@ class AIDetection:
                 return
 
             scan_start_x, scan_start_y, _ = segments[0]
-            prepare_script = (
-                "_AI_FIRST_LAYER_SCAN_PREPARE "
-                f"START_X={scan_start_x:.3f} "
-                f"START_Y={scan_start_y:.3f} "
-                f"REQUEST_ID={request_id}\n"
-                f"_AI_FIRST_LAYER_SCAN_PREPARED REQUEST_ID={request_id}"
-            )
+            prepare_script = "_AI_FIRST_LAYER_SCAN_PREPARE"
             self._first_layer_scan_state.update({
                 "phase": "pausing",
                 "total_segments": len(segments),
@@ -1326,17 +1210,7 @@ class AIDetection:
             pause_started = True
 
             self._first_layer_scan_state["phase"] = "preparing"
-            prepare_future = self.event_loop.create_future()
-            self._first_layer_scan_prepare_futures[
-                request_id
-            ] = prepare_future
-            try:
-                await kapis.run_gcode(prepare_script)
-                await self._wait_first_layer_scan_prepared(
-                    request_id, prepare_future
-                )
-            finally:
-                self._first_layer_scan_prepare_futures.pop(request_id, None)
+            await kapis.run_gcode(prepare_script)
 
             self._first_layer_scan_state["phase"] = "scanning"
             detection_task = self.event_loop.create_task(
@@ -1585,34 +1459,26 @@ class AIDetection:
                     )
                     try:
                         error_data = response.json()
-                        result = self._normalize_service_detection_result(
-                            error_data,
-                            defect_type,
-                            request_id,
-                            trigger_source,
-                            http_status=response.status_code,
-                            fallback_error=error_msg,
+                        error_msg = error_data.get(
+                            "message", error_msg
                         )
-                        return await self._publish_detection_result(result)
                     except Exception:
-                        return await self._publish_detection_result(
-                            self._build_error_result(
-                                defect_type,
-                                error_msg,
-                                request_id=request_id,
-                                trigger_source=trigger_source,
-                                http_status=response.status_code,
-                            )
+                        pass
+                    return await self._publish_detection_result(
+                        self._build_error_result(
+                            defect_type,
+                            error_msg,
+                            request_id=request_id,
+                            trigger_source=trigger_source,
                         )
+                    )
 
                 result = response.json()
-                result = self._normalize_service_detection_result(
-                    result,
-                    defect_type,
-                    request_id,
-                    trigger_source,
-                    http_status=response.status_code,
-                )
+                result["timestamp"] = time.time()
+                result["request_id"] = request_id
+                result["trigger_source"] = trigger_source
+                result.setdefault("model_name", defect_type)
+                result.setdefault("defect_type", defect_type)
                 return await self._publish_detection_result(result)
 
             except Exception as e:
@@ -1650,6 +1516,30 @@ class AIDetection:
                 detection.get("class_name", "") in blocking_set
             )
         ]
+
+    def _get_result_defect_type(self, result: Dict[str, Any]) -> str:
+        defect_type = result.get("model_name") or result.get("defect_type")
+        return str(defect_type or "")
+
+    def _get_pause_consecutive_requirement(self, defect_type: str) -> int:
+        category_settings = self.categories.get(defect_type, {})
+        raw_requirement = category_settings.get(
+            "pause_consecutive_detections",
+            DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS
+        )
+        try:
+            requirement = int(raw_requirement)
+        except (TypeError, ValueError):
+            requirement = DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS
+        return max(DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS, requirement)
+
+    def _reset_consecutive_defect_count(self, defect_type: str) -> None:
+        if defect_type:
+            self._consecutive_defect_counts[defect_type] = 0
+
+    def _reset_all_consecutive_defect_counts(self) -> None:
+        for defect_type in SUPPORTED_DEFECT_TYPES:
+            self._consecutive_defect_counts[defect_type] = 0
 
     def _is_printing(self) -> bool:
         """Return True when Klipper is actively printing."""
@@ -1709,11 +1599,36 @@ class AIDetection:
         """Handle detected defects — check confidence and
         optionally pause print.
         """
+        defect_type = self._get_result_defect_type(result)
         high_conf_detections = self._get_high_confidence_detections(result)
 
         if not high_conf_detections:
-            logging.debug("Defects detected but below confidence threshold")
+            if result.get("success", True):
+                self._reset_consecutive_defect_count(defect_type)
+            if result.get("has_defect", False):
+                logging.debug(
+                    "Defects detected but below confidence threshold"
+                )
             return
+
+        trigger_source = result.get("trigger_source")
+        is_first_layer_scan = trigger_source == TRIGGER_SOURCE_FIRST_LAYER_SCAN
+        is_printing = False
+        if self.pause_on_defect and not is_first_layer_scan:
+            is_printing = self._is_printing()
+
+        required_detections = self._get_pause_consecutive_requirement(
+            defect_type
+        )
+        consecutive_count = self._consecutive_defect_counts.get(
+            defect_type, 0
+        )
+        if self.pause_on_defect and not is_first_layer_scan and is_printing:
+            consecutive_count += 1
+            self._consecutive_defect_counts[defect_type] = consecutive_count
+        else:
+            self._reset_consecutive_defect_count(defect_type)
+            consecutive_count = 0
 
         defect_names = [
             d.get("class_name", "unknown")
@@ -1732,7 +1647,12 @@ class AIDetection:
             "request_id": result.get("request_id"),
             "trigger_source": result.get("trigger_source"),
             "timestamp": result.get("timestamp"),
-            "output_path": result.get("output_path")
+            "output_path": result.get("output_path"),
+            "consecutive_defects": consecutive_count,
+            "pause_consecutive_detections": required_detections,
+            "pause_threshold_reached": (
+                consecutive_count >= required_detections
+            ),
         }
         self.server.send_event(
             "ai_detection:defect_detected", notification_data
@@ -1741,16 +1661,25 @@ class AIDetection:
         # Pause print only while actively printing.  Pre-print checks should
         # block the job start instead of leaving the printer in a paused state.
         if self.pause_on_defect:
-            if result.get("trigger_source") == TRIGGER_SOURCE_FIRST_LAYER_SCAN:
+            if is_first_layer_scan:
                 logging.info(
                     "AI Detection: first layer scan defect will be handled "
                     "by the scan controller"
                 )
                 return
-            if not self._is_printing():
+            if not is_printing:
                 logging.info(
                     "AI Detection: defect found while printer idle, "
                     "skipping PAUSE"
+                )
+                return
+            if consecutive_count < required_detections:
+                logging.info(
+                    "AI Detection: %s defect streak %s/%s, waiting before "
+                    "pausing",
+                    defect_type,
+                    consecutive_count,
+                    required_detections
                 )
                 return
             try:
@@ -1758,6 +1687,7 @@ class AIDetection:
                     "klippy_apis"
                 )
                 await kapis.run_gcode("PAUSE")
+                self._reset_consecutive_defect_count(defect_type)
                 logging.warning(
                     f"Print paused due to detected defect: "
                     f"{result.get('model_name')}"
@@ -1866,6 +1796,22 @@ class AIDetection:
                         f"detection_interval for {cat_name} must be >= 10.0",
                         400
                     )
+                # Validate auto-pause confirmation count
+                pause_count = cat_settings.get(
+                    "pause_consecutive_detections",
+                    DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS
+                )
+                if (
+                    not isinstance(pause_count, int) or
+                    isinstance(pause_count, bool) or
+                    pause_count < DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS
+                ):
+                    raise self.server.error(
+                        "pause_consecutive_detections for "
+                        f"{cat_name} must be an integer >= "
+                        f"{DEFAULT_PAUSE_CONSECUTIVE_DETECTIONS}",
+                        400
+                    )
                 for class_filter in ("blocking_classes", "ignore_classes"):
                     if class_filter in cat_settings and not isinstance(
                         cat_settings[class_filter], list
@@ -1874,12 +1820,14 @@ class AIDetection:
                             f"{class_filter} for {cat_name} must be a list",
                             400
                         )
-                if cat_name in TIME_SCHEDULE_DISABLED_DEFECT_TYPES:
+                if cat_name in PRE_PRINT_ONLY_DEFECT_TYPES:
                     cat_settings["scheduled"] = False
 
             self.categories = categories
             self._apply_category_defaults()
             self._normalize_categories()
+            for defect_type in SUPPORTED_DEFECT_TYPES:
+                self._reset_consecutive_defect_count(defect_type)
 
         if "pause_on_defect" in args:
             self.pause_on_defect = web_request.get_boolean(
