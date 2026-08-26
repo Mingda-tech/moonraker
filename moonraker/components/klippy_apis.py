@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 import logging
+import re
 from ..utils import Sentinel
 from ..common import WebRequest, APITransport, RequestType
 
@@ -40,6 +41,7 @@ SUBSCRIPTION_ENDPOINT = "objects/subscribe"
 STATUS_ENDPOINT = "objects/query"
 OBJ_LIST_ENDPOINT = "objects/list"
 REG_METHOD_ENDPOINT = "register_remote_method"
+AI_PLATFORM_V3_PREFLIGHT_HOOK = 1
 
 class KlippyAPI(APITransport):
     def __init__(self, config: ConfigHelper) -> None:
@@ -65,6 +67,9 @@ class KlippyAPI(APITransport):
         )
         self.server.register_endpoint(
             "/printer/print/start", RequestType.POST, self._gcode_start_print
+        )
+        self.server.register_notification(
+            "ai_detection:preflight_result", "ai_preflight_result"
         )
         self.server.register_endpoint(
             "/printer/restart", RequestType.POST, self._gcode_restart
@@ -118,12 +123,63 @@ class KlippyAPI(APITransport):
 
     async def run_gcode(self,
                         script: str,
-                        default: Any = Sentinel.MISSING
+                        default: Any = Sentinel.MISSING,
+                        ai_preflight_checked: bool = False
                         ) -> str:
+        if not ai_preflight_checked:
+            filename = self._print_filename_from_gcode(script)
+            if filename is not None:
+                await self._run_ai_preflight(filename)
         params = {'script': script}
         result = await self._send_klippy_request(
             GCODE_ENDPOINT, params, default)
         return result
+
+    @staticmethod
+    def _print_filename_from_gcode(script: str) -> Optional[str]:
+        match = re.search(
+            r'(?im)^\s*SDCARD_PRINT_FILE\b[^\r\n]*?\bFILENAME='
+            r'(?:(?:"((?:\\.|[^"\\])*)")|(\S+))',
+            script,
+        )
+        if match is None:
+            return None
+        value = match.group(1) if match.group(1) is not None else match.group(2)
+        return value.replace('\\"', '"').replace('\\\\', '\\')
+
+    async def _run_ai_preflight(self, filename: str) -> Dict[str, Any]:
+        ai_detection: Optional[AIDetection]
+        ai_detection = self.server.lookup_component("ai_detection", None)
+        if ai_detection is None:
+            check_result = {
+                "protocolVersion": "AI_PLATFORM_V3",
+                "result": "UNAVAILABLE",
+                "riskLevel": "UNKNOWN",
+                "allowPrint": True,
+                "reason": "AI_AGENT_UNAVAILABLE",
+            }
+        else:
+            logging.info(
+                "Running AI pre-print foreign body check before starting %s",
+                filename
+            )
+            check_result = await ai_detection.run_preflight(filename)
+        await self.server.send_event(
+            "ai_detection:preflight_result", check_result
+        )
+        if not bool(check_result.get("allowPrint", True)):
+            raise self.server.error(
+                "AI pre-print foreign body check blocked print start: "
+                f"{check_result.get('result', 'CRITICAL')}",
+                409
+            )
+        if check_result.get("result") == "UNAVAILABLE":
+            logging.warning(
+                "AI pre-print foreign body check unavailable for %s; "
+                "continuing because V3 preflight is fail-open",
+                filename
+            )
+        return check_result
 
     async def start_print(
         self,
@@ -139,51 +195,15 @@ class KlippyAPI(APITransport):
         # XXX - validate that file is on disk
         if filename[0] == '/':
             filename = filename[1:]
+        preflight_filename = filename
         # Escape existing double quotes in the file name
         filename = filename.replace("\"", "\\\"")
-        ai_detection: Optional[AIDetection]
-        ai_detection = self.server.lookup_component("ai_detection", None)
-        if (
-            ai_detection is not None and
-            ai_detection.should_run_pre_print_check("foreignBody")
-        ):
-            logging.info(
-                "Running AI pre-print foreign body check before starting %s",
-                filename
-            )
-            check_result = await ai_detection.run_pre_print_check(
-                "foreignBody"
-            )
-            if not check_result.get("success", False):
-                if check_result.get("pre_print_skipped", False):
-                    logging.warning(
-                        "AI pre-print foreign body check skipped for %s: %s",
-                        filename,
-                        check_result.get("error", "unknown error")
-                    )
-                else:
-                    raise self.server.error(
-                        "AI pre-print foreign body check failed: "
-                        f"{check_result.get('error', 'unknown error')}",
-                        503
-                    )
-            if check_result.get("pre_print_blocked", False):
-                detected_names = ", ".join(
-                    detection.get("class_name", "unknown")
-                    for detection in check_result.get(
-                        "blocking_detections", []
-                    )
-                ) or "foreignBody"
-                raise self.server.error(
-                    "AI pre-print foreign body check blocked print start: "
-                    f"{detected_names}",
-                    409
-                )
+        await self._run_ai_preflight(preflight_filename)
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
         if wait_klippy_started:
             await self.klippy.wait_started()
         logging.info(f"Requesting Job Start, filename = {filename}")
-        ret = await self.run_gcode(script)
+        ret = await self.run_gcode(script, ai_preflight_checked=True)
         self.server.send_event("klippy_apis:job_start_complete", user)
         return ret
 
