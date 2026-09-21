@@ -4808,8 +4808,9 @@ JSON-RPC request:
 
 Parameters:
 
-- `refresh`: (Optional) When set to true state for all updaters will be refreshed.
-  The default is `false`.  A request to refresh is aborted under the following
+- `refresh`: (Optional) When set to true state for all application updaters will
+  be refreshed.  System package status is never refreshed by this request.  The
+  default is `false`.  A request to refresh is aborted under the following
   conditions:
     - An update is in progress
     - A print is in progress
@@ -4846,6 +4847,7 @@ and `fluidd` are present as clients configured in `moonraker.conf`
             "is_valid": true,
             "configured_type": "git_repo",
             "corrupt": false,
+            "remote_refresh_error": false,
             "info_tags": [],
             "detected_type": "git_repo",
             "remote_alias": "arksine",
@@ -4991,6 +4993,9 @@ fields:
   Note that the most common cause of repo corruption is removing power from
   the host machine without safely shutting down.  Damaged storage can also
   lead to repo corruption.
+- `remote_refresh_error`: true when the most recent remote fetch failed.  This
+  does not indicate local repository corruption.  The local version and dirty
+  state are still refreshed before the remote request is attempted.
 - `is_dirty`: true if a `git_repo` has modified files.  A dirty repo cannot
   be updated.
 - `detached`: true if the `git_repo` is currently in a detached state.
@@ -5079,8 +5084,9 @@ JSON-RPC request:
 
 Parameters:
 
-- `name`: (Optional) The name of the specified application.  If omitted
-  all registered applications will be refreshed.
+- `name`: (Optional) The name of the specified application.  If omitted all
+  registered applications except `system` will be refreshed.  A request that
+  explicitly names `system` is rejected.
 
 Returns:
 

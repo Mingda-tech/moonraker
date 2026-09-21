@@ -64,9 +64,8 @@ class GitDeploy(AppDeploy):
         except Exception as e:
             if raise_exc or isinstance(e, asyncio.CancelledError):
                 raise
-        else:
-            self._is_valid = self.repo.is_valid()
         finally:
+            self._is_valid = self.repo.is_valid()
             self.log_info(f"Channel: {self.channel}")
             if not self._is_valid:
                 self.log_info("Repo validation check failed, updates disabled")
@@ -78,6 +77,10 @@ class GitDeploy(AppDeploy):
         await self.repo.wait_for_init()
         if not self._is_valid:
             raise self.log_exc("Update aborted, repo not valid", False)
+        if self.repo.remote_refresh_error:
+            raise self.log_exc(
+                "Update aborted, remote repository unavailable", False
+            )
         if self.repo.is_dirty():
             raise self.log_exc(
                 "Update aborted, repo has been modified", False)
@@ -180,7 +183,7 @@ class GitDeploy(AppDeploy):
 GIT_ASYNC_TIMEOUT = 300.
 GIT_ENV_VARS = {
     'GIT_HTTP_LOW_SPEED_LIMIT': "1000",
-    'GIT_HTTP_LOW_SPEED_TIME ': "20"
+    'GIT_HTTP_LOW_SPEED_TIME': "20"
 }
 GIT_MAX_LOG_CNT = 100
 GIT_LOG_FMT = (
@@ -191,6 +194,23 @@ GIT_REF_FMT = (
     "%(else)%(objecttype) %(objectname)%(end) %(refname)'"
 )
 SRC_EXTS = (".py", ".c", ".cpp")
+
+_GIT_CORRUPTION_MARKERS = (
+    "bad object",
+    "corrupt",
+    "invalid object",
+    "loose object",
+    "object file",
+    "reference is not a tree",
+    "unable to read tree",
+)
+
+
+def is_git_corruption_message(message: str) -> bool:
+    """Return True only when Git reports local object database damage."""
+    normalized = message.strip().lower()
+    return any(marker in normalized for marker in _GIT_CORRUPTION_MARKERS)
+
 
 class GitRepo:
     def __init__(
@@ -261,6 +281,9 @@ class GitRepo:
         self.commits_behind_count: int = storage.get('cbh_count', 0)
         self.diverged: bool = storage.get("diverged", False)
         self.repo_corrupt: bool = storage.get('corrupt', False)
+        self.remote_refresh_error: bool = storage.get(
+            'remote_refresh_error', False
+        )
         self.modified_files: List[str] = storage.get("modified_files", [])
         self.untracked_files: List[str] = storage.get("untracked_files", [])
         def_rbs = self.capture_state_for_rollback()
@@ -295,6 +318,7 @@ class GitRepo:
             'cbh_count': self.commits_behind_count,
             'diverged': self.diverged,
             'corrupt': self.repo_corrupt,
+            'remote_refresh_error': self.remote_refresh_error,
             'modified_files': self.modified_files,
             'untracked_files': self.untracked_files
         }
@@ -333,10 +357,6 @@ class GitRepo:
                         "Hard Recovery not available"
                     )
                     self.recovery_url = "?"
-            if need_fetch:
-                await self.fetch()
-            self.diverged = await self.check_diverged()
-
             # Parse GitHub Owner from URL
             owner_match = re.match(r"https?://[^/]+/([^/]+)", self.upstream_url)
             self.git_owner = "?"
@@ -351,8 +371,22 @@ class GitRepo:
             self.current_commit = await self.rev_parse("HEAD")
             git_desc = await self.describe("--always --tags --long --dirty --abbrev=8")
             cur_ver = GitVersion(git_desc.strip())
+            self.current_version = await self._normalize_current_version(
+                cur_ver, self.upstream_version
+            )
+            # Local status, revision, and version all passed validation.  A later
+            # transport failure must not be reported as local repository damage.
+            self.repo_corrupt = False
+            if need_fetch:
+                self.remote_refresh_error = False
+                try:
+                    await self.fetch()
+                except Exception:
+                    self.remote_refresh_error = True
+                    raise
+            self.diverged = await self.check_diverged()
             upstream_ver = await self._get_upstream_version()
-            await self._set_versions(cur_ver, upstream_ver)
+            await self._set_versions(self.current_version, upstream_ver)
 
             # Get Commits Behind
             self.commits_behind = []
@@ -373,6 +407,8 @@ class GitRepo:
             raise
         else:
             self.initialized = True
+            if need_fetch:
+                self.remote_refresh_error = False
             # If no exception was raised assume the repo is not corrupt
             self.repo_corrupt = False
             if self.rollback_commit == "?" or self.rollback_branch == "?":
@@ -566,21 +602,9 @@ class GitRepo:
     async def _set_versions(
         self, current_version: GitVersion, upstream_version: GitVersion
     ) -> None:
-        if not current_version.is_valid_version():
-            log_msg = (
-                f"Git repo {self.alias}: Failed to detect current version, got "
-                f"'{current_version}'. "
-            )
-            tag = upstream_version.infer_last_tag()
-            count = await self.rev_list("HEAD --count")
-            sha_part = ""
-            if current_version.is_fallback():
-                sha_part = f"-g{current_version}"
-            elif self.current_commit not in ("?", ""):
-                sha_part = f"-g{self.current_commit[:8]}"
-            current_version = GitVersion(f"{tag}-{count}{sha_part}-inferred")
-            log_msg += f"Falling back to inferred version: {current_version}"
-            logging.info(log_msg)
+        current_version = await self._normalize_current_version(
+            current_version, upstream_version
+        )
         if self.channel == Channel.DEV:
             if not upstream_version.is_valid_version():
                 log_msg = (
@@ -604,6 +628,28 @@ class GitRepo:
                 self.upstream_commit = self.current_commit
         self.current_version = current_version
         self.upstream_version = upstream_version
+
+    async def _normalize_current_version(
+        self,
+        current_version: GitVersion,
+        upstream_version: GitVersion
+    ) -> GitVersion:
+        if not current_version.is_valid_version():
+            log_msg = (
+                f"Git repo {self.alias}: Failed to detect current version, got "
+                f"'{current_version}'. "
+            )
+            tag = upstream_version.infer_last_tag()
+            count = await self.rev_list("HEAD --count")
+            sha_part = ""
+            if current_version.is_fallback():
+                sha_part = f"-g{current_version}"
+            elif self.current_commit not in ("?", ""):
+                sha_part = f"-g{self.current_commit[:8]}"
+            current_version = GitVersion(f"{tag}-{count}{sha_part}-inferred")
+            log_msg += f"Falling back to inferred version: {current_version}"
+            logging.info(log_msg)
+        return current_version
 
     async def wait_for_init(self) -> None:
         if self.init_evt is not None:
@@ -667,6 +713,8 @@ class GitRepo:
     def _check_warnings(self) -> None:
         self.repo_warnings.clear()
         self.repo_anomalies.clear()
+        if self.remote_refresh_error:
+            self.repo_warnings.append("Failed to refresh remote repository")
         if self.repo_corrupt:
             self.repo_warnings.append("Repo is corrupt")
         if self.git_branch == "?":
@@ -999,6 +1047,7 @@ class GitRepo:
             'full_version_string': self.current_version.full_version,
             'pristine': no_untrk_src and not self.current_version.dirty,
             'corrupt': self.repo_corrupt,
+            'remote_refresh_error': self.remote_refresh_error,
             'warnings': self.repo_warnings,
             'anomalies': self.repo_anomalies
         }
@@ -1180,7 +1229,7 @@ class GitRepo:
         self.fetch_input_recd = True
         out = output.decode().strip()
         if out:
-            if out.startswith("fatal: "):
+            if is_git_corruption_message(out):
                 self.repo_corrupt = True
             self.git_messages.append(out)
             self.cmd_helper.notify_update_response(out)

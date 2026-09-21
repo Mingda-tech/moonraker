@@ -1812,14 +1812,14 @@ refresh_interval: 672
 #   for new updates.  This interval is applies to updates for Moonraker,
 #   Klipper, and System Packages, and is the default for all clients.
 #   The default is 672 hours (28 days).
-enable_system_updates: True
+enable_system_updates: False
 #   A boolean value that can be used to toggle system package updates.
 #   Currently Moonraker only supports updating packages via APT, so
 #   this option is useful for users that wish to experiment with linux
 #   distros that use other package management applications, or users
 #   that prefer to manage their packages directly.  Note that if this
 #   is set to False users will be need to make sure that all system
-#   dependencies are up to date.  The default is True.
+#   dependencies are up to date.  The default is False.
 enable_packagekit: True
 #   This option is available when system updates are enabled via the
 #   "enable_system_updates" option.  When set to True, system package

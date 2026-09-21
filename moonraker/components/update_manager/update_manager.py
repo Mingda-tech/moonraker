@@ -50,6 +50,13 @@ if TYPE_CHECKING:
 
 # Check To see if Updates are necessary each hour
 UPDATE_REFRESH_INTERVAL = 3600.
+SYSTEM_UPDATER_NAME = "system"
+
+
+def should_refresh_updater(name: str) -> bool:
+    """System packages are intentionally excluded from status refreshes."""
+    return name != SYSTEM_UPDATER_NAME
+
 
 def get_deploy_class(
     app_type: Union[AppType, str], default: _T
@@ -86,7 +93,7 @@ class UpdateManager:
 
         self.cmd_helper = CommandHelper(config, self.get_updaters)
         self.updaters: Dict[str, BaseDeploy] = {}
-        if config.getboolean('enable_system_updates', True):
+        if config.getboolean('enable_system_updates', False):
             self.updaters['system'] = PackageDeploy(config, self.cmd_helper)
         mcfg = self.app_config["moonraker"]
         kcfg = self.app_config["klipper"]
@@ -270,7 +277,10 @@ class UpdateManager:
         async with self.cmd_request_lock:
             try:
                 for name, updater in list(self.updaters.items()):
-                    if updater.needs_refresh(log_remaining_time):
+                    if (
+                        should_refresh_updater(name) and
+                        updater.needs_refresh(log_remaining_time)
+                    ):
                         await updater.refresh()
                         need_notify = True
             except Exception:
@@ -402,7 +412,7 @@ class UpdateManager:
         vinfo: Dict[str, Any] = {}
         try:
             for name, updater in list(self.updaters.items()):
-                if check_refresh:
+                if check_refresh and should_refresh_updater(name):
                     await updater.refresh()
                 vinfo[name] = updater.get_update_status()
         except Exception:
@@ -424,6 +434,8 @@ class UpdateManager:
         self, web_request: WebRequest
     ) -> Dict[str, Any]:
         name: Optional[str] = web_request.get_str("name", None)
+        if name == SYSTEM_UPDATER_NAME:
+            raise self.server.error("System update refresh is disabled", 400)
         if name is not None and name not in self.updaters:
             raise self.server.error(f"No updater registered for '{name}'")
         machine: Machine = self.server.lookup_component("machine")
@@ -439,7 +451,10 @@ class UpdateManager:
         async with self.cmd_request_lock:
             vinfo: Dict[str, Any] = {}
             for updater_name, updater in list(self.updaters.items()):
-                if name is None or updater_name == name:
+                if (
+                    should_refresh_updater(updater_name) and
+                    (name is None or updater_name == name)
+                ):
                     await updater.refresh()
                 vinfo[updater_name] = updater.get_update_status()
             ret = self.cmd_helper.get_rate_limit_stats()
