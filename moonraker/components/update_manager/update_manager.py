@@ -11,6 +11,7 @@ import logging
 import time
 import tempfile
 import pathlib
+import contextlib
 from .common import AppType, get_base_configuration, get_app_type
 from .base_deploy import BaseDeploy
 from .app_deploy import AppDeploy
@@ -19,6 +20,7 @@ from .zip_deploy import ZipDeploy
 from .system_deploy import PackageDeploy
 from ...common import RequestType
 from ...utils.filelock import AsyncExclusiveFileLock, LockTimeout
+from ...utils.software_update_gate import DEFAULT_GATE, software_update_mutation
 
 # Annotation imports
 from typing import (
@@ -276,13 +278,14 @@ class UpdateManager:
             return eventtime + UPDATE_REFRESH_INTERVAL
         async with self.cmd_request_lock:
             try:
-                for name, updater in list(self.updaters.items()):
-                    if (
-                        should_refresh_updater(name) and
-                        updater.needs_refresh(log_remaining_time)
-                    ):
-                        await updater.refresh()
-                        need_notify = True
+                with DEFAULT_GATE.mutation():
+                    for name, updater in list(self.updaters.items()):
+                        if (
+                            should_refresh_updater(name) and
+                            updater.needs_refresh(log_remaining_time)
+                        ):
+                            await updater.refresh()
+                            need_notify = True
             except Exception:
                 logging.exception("Unable to Refresh Status")
                 return eventtime + UPDATE_REFRESH_INTERVAL
@@ -292,6 +295,7 @@ class UpdateManager:
             self.cmd_helper.notify_update_refreshed()
         return eventtime + UPDATE_REFRESH_INTERVAL
 
+    @software_update_mutation
     async def _handle_update_request(self,
                                      web_request: WebRequest
                                      ) -> str:
@@ -317,6 +321,7 @@ class UpdateManager:
                 self.cmd_helper.clear_update_info()
         return "ok"
 
+    @software_update_mutation
     async def _handle_full_update_request(self,
                                           web_request: WebRequest
                                           ) -> str:
@@ -411,10 +416,11 @@ class UpdateManager:
                 self.cmd_request_lock.release()
         vinfo: Dict[str, Any] = {}
         try:
-            for name, updater in list(self.updaters.items()):
-                if check_refresh and should_refresh_updater(name):
-                    await updater.refresh()
-                vinfo[name] = updater.get_update_status()
+            with DEFAULT_GATE.mutation() if check_refresh else contextlib.nullcontext():
+                for name, updater in list(self.updaters.items()):
+                    if check_refresh and should_refresh_updater(name):
+                        await updater.refresh()
+                    vinfo[name] = updater.get_update_status()
         except Exception:
             raise
         finally:
@@ -430,6 +436,7 @@ class UpdateManager:
             )
         return ret
 
+    @software_update_mutation
     async def _handle_refresh_request(
         self, web_request: WebRequest
     ) -> Dict[str, Any]:
@@ -466,6 +473,7 @@ class UpdateManager:
             )
         return ret
 
+    @software_update_mutation
     async def _handle_repo_recovery(self, web_request: WebRequest) -> str:
         if self.kconn.is_printing():
             raise self.server.error(
@@ -492,6 +500,7 @@ class UpdateManager:
                 self.cmd_helper.clear_update_info()
         return "ok"
 
+    @software_update_mutation
     async def _handle_rollback(self, web_request: WebRequest) -> str:
         if self.kconn.is_printing():
             raise self.server.error("Rollback Attempt Refused: Klippy is printing")

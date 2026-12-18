@@ -14,7 +14,8 @@ import threading
 import copy
 import logging
 from io import StringIO
-from .utils import Sentinel
+from .utils import Sentinel, ServerError
+from .utils.software_update_gate import DEFAULT_GATE
 from .common import RenderableTemplate
 
 # Annotation imports
@@ -517,9 +518,18 @@ class ConfigHelper:
                 if backup_mtime >= cfg_mtime:
                     # Backup already exists and is current
                     return
-            backup_fp = backup.open("w")
-            self.config.write(backup_fp)
+            with DEFAULT_GATE.mutation():
+                with backup.open("w") as backup_fp:
+                    self.config.write(backup_fp)
+                backup_fp = None
             logging.info(f"Backing up last working configuration to '{backup}'")
+        except ServerError as exc:
+            if exc.status_code == 409:
+                # Optional startup backup must not fail startup during an online
+                # updater's restart/health cycle. The existing backup is untouched.
+                logging.info("Configuration backup deferred by software update gate")
+            else:
+                logging.exception("Unable to verify configuration backup maintenance state")
         except Exception:
             logging.exception("Failed to create a backup")
         finally:
@@ -809,15 +819,16 @@ class FileSourceWrapper(ConfigSourceWrapper):
 
     def _do_save(self) -> bool:
         with self.save_lock:
-            self.backup.clear()
             if not self.updates_pending:
                 return False
-            for idx in self.updates_pending:
-                fpath = self.files[idx]
-                fpath.write_text(
-                    self.raw_config_data[idx], encoding="utf-8"
-                )
-            self.updates_pending.clear()
+            with DEFAULT_GATE.mutation():
+                self.backup.clear()
+                for idx in self.updates_pending:
+                    fpath = self.files[idx]
+                    fpath.write_text(
+                        self.raw_config_data[idx], encoding="utf-8"
+                    )
+                self.updates_pending.clear()
             return True
 
     def cancel(self):
@@ -867,7 +878,7 @@ class FileSourceWrapper(ConfigSourceWrapper):
         return fut
 
     def _do_write(self, dest_folder: Union[str, pathlib.Path]) -> None:
-        with self.save_lock:
+        with self.save_lock, DEFAULT_GATE.mutation():
             if isinstance(dest_folder, str):
                 dest_folder = pathlib.Path(dest_folder)
             dest_folder = dest_folder.expanduser().resolve()

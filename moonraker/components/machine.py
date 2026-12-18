@@ -21,7 +21,8 @@ import tempfile
 import getpass
 import configparser
 from ..confighelper import FileSourceWrapper
-from ..utils import source_info, cansocket, sysfs_devs, load_system_module
+from ..utils import source_info, cansocket, sysfs_devs, load_system_module, ServerError
+from ..utils.software_update_gate import DEFAULT_GATE
 from ..utils import json_wrapper as jsonw
 from ..common import RequestType
 
@@ -1689,6 +1690,17 @@ class InstallValidator:
         db: MoonrakerDatabase = self.server.lookup_component("database")
         if not self.validation_enabled:
             return False
+        try:
+            # Online updater restarts can hold the task lock without a screen
+            # marker. Probe before any service/config migration; do not retain a
+            # non-reentrant flock while cfg_source.save() takes its own lease.
+            with DEFAULT_GATE.mutation():
+                pass
+        except ServerError:
+            # Keep validation pending. The screen rejects this candidate instead
+            # of allowing install-time migration outside its configuration snapshot.
+            logging.info("Installation validation deferred by software update gate")
+            return False
         fm: FileManager = self.server.lookup_component("file_manager")
         need_restart: bool = False
         has_error: bool = False
@@ -1721,6 +1733,7 @@ class InstallValidator:
         return False
 
     async def _check_service_file(self) -> bool:
+        DEFAULT_GATE.ensure_available()
         if not self.sc_enabled:
             return False
         machine: Machine = self.server.lookup_component("machine")
@@ -1995,6 +2008,7 @@ class InstallValidator:
         )
 
     async def _check_configuration(self) -> bool:
+        DEFAULT_GATE.ensure_available()
         if not self.cc_enabled or not self.data_path_valid:
             return False
         db: MoonrakerDatabase = self.server.lookup_component("database")

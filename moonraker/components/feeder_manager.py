@@ -22,6 +22,8 @@ CAN_ID_HANDSHAKE_REQ = 0x3F0   # 打印机→送料器 握手请求
 CAN_ID_HANDSHAKE_RSP = 0x3F1   # 送料器→打印机 握手响应
 CAN_ID_COMMAND = 0x10A          # 打印机→送料器 命令
 CAN_ID_RESPONSE = 0x10B         # 送料器→打印机 响应
+KLIPPER_DEFAULT_CAN_INTERFACE = "can0"
+FEEDER_DEFAULT_CAN_INTERFACE = "can1"
 
 # 命令码定义
 CMD_PRINT_PRINTING = 0x04
@@ -57,14 +59,86 @@ HEAD2_RUNOUT_CHANNEL = 2
 DEFAULT_HEAD2_RUNOUT_PAUSE_TIMEOUT = 30.0
 
 
+def _lookup_option_ci(mapping: dict, key: str) -> str | None:
+    if not isinstance(mapping, dict):
+        return None
+    if key in mapping:
+        val = mapping[key]
+    else:
+        target = key.lower()
+        val = None
+        for k, v in mapping.items():
+            if isinstance(k, str) and k.lower() == target:
+                val = v
+                break
+    if val is None:
+        return None
+    text = str(val).strip()
+    return text or None
+
+
+def extract_klipper_can_interfaces(
+    configfile: object,
+) -> tuple[bool, dict[str, list[str]]]:
+    """Extract Klipper CAN interface ownership from a Moonraker configfile object."""
+    if not isinstance(configfile, dict):
+        return False, {}
+
+    raw_config = configfile.get("config")
+    raw_settings = configfile.get("settings")
+    has_config = isinstance(raw_config, dict) and bool(raw_config)
+    has_settings = isinstance(raw_settings, dict) and bool(raw_settings)
+    if not has_config and not has_settings:
+        return False, {}
+
+    settings_by_lower: dict[str, dict] = {}
+    if has_settings:
+        for sec_name, sec_opts in raw_settings.items():
+            if isinstance(sec_name, str) and isinstance(sec_opts, dict):
+                settings_by_lower[sec_name.lower()] = sec_opts
+
+    merged_sections: dict[str, tuple[str, dict]] = {}
+    if has_config:
+        for sec_name, sec_opts in raw_config.items():
+            if not isinstance(sec_name, str) or not isinstance(sec_opts, dict):
+                continue
+            key = sec_name.lower()
+            combined = dict(settings_by_lower.get(key, {}))
+            combined.update(sec_opts)
+            merged_sections[key] = (sec_name, combined)
+
+    if has_settings:
+        for sec_name, sec_opts in raw_settings.items():
+            if not isinstance(sec_name, str) or not isinstance(sec_opts, dict):
+                continue
+            key = sec_name.lower()
+            if key not in merged_sections:
+                merged_sections[key] = (sec_name, dict(sec_opts))
+
+    owners: dict[str, list[str]] = {}
+    for display_name, opts in merged_sections.values():
+        if not _lookup_option_ci(opts, "canbus_uuid"):
+            continue
+        raw_iface = _lookup_option_ci(opts, "canbus_interface")
+        iface = (raw_iface or KLIPPER_DEFAULT_CAN_INTERFACE).strip().lower()
+        sections = owners.setdefault(iface, [])
+        if display_name not in sections:
+            sections.append(display_name)
+    return True, owners
+
+
 class FeederManager:
     """送料模块管理器 - 处理CAN通信"""
 
     def __init__(self, config) -> None:
         self.server = config.get_server()
         self.event_loop = self.server.get_event_loop()
-        self.can_interface = config.get('can_interface', 'can1')
+        self.can_interface = (
+            str(config.get('can_interface', FEEDER_DEFAULT_CAN_INTERFACE)).strip().lower()
+            or FEEDER_DEFAULT_CAN_INTERFACE
+        )
         self.can_bitrate = config.getint('can_bitrate', 1000000)
+        self._can_conflict_owners: list[str] = []
         self.head2_runout_pause_timeout = config.getfloat(
             'head2_runout_pause_timeout',
             DEFAULT_HEAD2_RUNOUT_PAUSE_TIMEOUT,
@@ -126,12 +200,56 @@ class FeederManager:
 
         logging.info(f"FeederManager initialized: {self.can_interface}")
 
+    async def _check_can_interface_safe(self, kapis) -> bool:
+        """Verify target CAN interface is not owned by any Klipper MCU before sending 0x3F0/0x10A."""
+        try:
+            result = await kapis.query_objects({"configfile": ["config", "settings"]})
+        except Exception as e:
+            self._can_conflict_owners = []
+            logging.error(
+                "FeederManager: Failed to query Klipper configfile; refusing to open "
+                "CAN interface '%s' to prevent MCU ID collision: %s",
+                self.can_interface,
+                e,
+            )
+            return False
+
+        configfile = result.get("configfile") if isinstance(result, dict) else None
+        verified, owners = extract_klipper_can_interfaces(configfile)
+        if not verified:
+            self._can_conflict_owners = []
+            logging.error(
+                "FeederManager: Klipper configfile unavailable; refusing to open "
+                "CAN interface '%s' to prevent MCU ID collision",
+                self.can_interface,
+            )
+            return False
+
+        conflicting = owners.get(self.can_interface, [])
+        if conflicting:
+            self._can_conflict_owners = list(conflicting)
+            logging.error(
+                "FeederManager: Refusing to open CAN interface '%s' because it is owned "
+                "by Klipper (%s). Default convention: Klipper uses %s, feeder uses %s.",
+                self.can_interface,
+                ", ".join(conflicting),
+                KLIPPER_DEFAULT_CAN_INTERFACE,
+                FEEDER_DEFAULT_CAN_INTERFACE,
+            )
+            return False
+
+        self._can_conflict_owners = []
+        return True
+
     async def _on_klippy_ready(self) -> None:
-        logging.info("FeederManager: Klippy ready, connecting CAN...")
-        self._connect_can()
+        logging.info("FeederManager: Klippy ready, validating CAN interface...")
+        kapis = self.server.lookup_component('klippy_apis')
+        if await self._check_can_interface_safe(kapis):
+            self._connect_can()
+        elif self.bus:
+            self._disconnect_can()
 
         # 订阅 Klipper 的 print_stats 状态
-        kapis = self.server.lookup_component('klippy_apis')
         try:
             await kapis.subscribe_objects({"print_stats": ["state"]})
             logging.debug("FeederManager: Subscribed to print_stats")
@@ -708,6 +826,12 @@ class FeederManager:
         data = web_request.get("data", [])
 
         if not self.bus:
+            if self._can_conflict_owners:
+                raise self.server.error(
+                    f"CAN interface {self.can_interface} conflicts with Klipper "
+                    f"({', '.join(self._can_conflict_owners)})",
+                    503,
+                )
             raise self.server.error("CAN bus not connected", 503)
 
         if not data:

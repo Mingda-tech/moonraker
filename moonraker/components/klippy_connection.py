@@ -14,6 +14,7 @@ import asyncio
 import pathlib
 from ..utils import ServerError, get_unix_peer_credentials
 from ..utils import json_wrapper as jsonw
+from ..utils.software_update_gate import check_printer_request
 from ..common import KlippyState, RequestType
 
 # Annotation imports
@@ -193,6 +194,11 @@ class KlippyConnection:
             await self.close()
 
     async def _write_request(self, request: KlippyRequest) -> None:
+        try:
+            check_printer_request(request.rpc_method, request.params)
+        except ServerError as exc:
+            request.set_exception(exc)
+            return
         if self.writer is None or self.closing:
             request.set_exception(ServerError("Klippy Host not connected", 503))
             return
@@ -570,6 +576,7 @@ class KlippyConnection:
             conn.send_status(conn_status, eventtime)
 
     async def request(self, web_request: WebRequest) -> Any:
+        check_printer_request(web_request.get_endpoint(), web_request.get_args())
         if not self.is_connected():
             raise ServerError("Klippy Host not connected", 503)
         rpc_method = web_request.get_endpoint()

@@ -20,6 +20,9 @@ from inotify_simple import INotify
 from inotify_simple import flags as iFlags
 from ...utils import source_info
 from ...utils import json_wrapper as jsonw
+from ...utils.software_update_gate import (
+    DEFAULT_GATE, software_update_file_request, software_update_mutation,
+)
 from ...common import RequestType, TransportType
 
 # Annotation imports
@@ -262,6 +265,7 @@ class FileManager:
         self.full_access_roots.clear()
 
     def check_write_enabled(self):
+        DEFAULT_GATE.ensure_available()
         if not self.full_access_roots:
             raise self.server.error(
                 "Write access is currently disabled.  Check notifications "
@@ -482,6 +486,7 @@ class FileManager:
             info["thumbnail_path"] = str(thumbpath)
         return thumblist
 
+    @software_update_file_request
     async def _handle_directory_request(self,
                                         web_request: WebRequest
                                         ) -> Dict[str, Any]:
@@ -573,6 +578,7 @@ class FileManager:
                     f"root '{root}'")
         return root, dest_path
 
+    @software_update_mutation
     async def _handle_file_move_copy(self,
                                      web_request: WebRequest
                                      ) -> Dict[str, Any]:
@@ -635,6 +641,7 @@ class FileManager:
                 action, dest_root, full_dest, src_info[0], src_info[1]
             )
 
+    @software_update_mutation
     async def _handle_zip_files(
         self, web_request: WebRequest
     ) -> Dict[str, Any]:
@@ -814,16 +821,17 @@ class FileManager:
         # lookup root file path
         async with self.sync_lock:
             try:
-                upload_info = self._parse_upload_args(form_args)
-                self.check_reserved_path(upload_info["dest_path"], True)
-                self.sync_lock.setup("create_file", upload_info["dest_path"])
-                root = upload_info['root']
-                if root not in self.full_access_roots:
-                    raise self.server.error(f"Invalid root request: {root}")
-                if root == "gcodes" and upload_info['ext'] in VALID_GCODE_EXTS:
-                    result = await self._finish_gcode_upload(upload_info)
-                else:
-                    result = await self._finish_standard_upload(upload_info)
+                with DEFAULT_GATE.mutation():
+                    upload_info = self._parse_upload_args(form_args)
+                    self.check_reserved_path(upload_info["dest_path"], True)
+                    self.sync_lock.setup("create_file", upload_info["dest_path"])
+                    root = upload_info['root']
+                    if root not in self.full_access_roots:
+                        raise self.server.error(f"Invalid root request: {root}")
+                    if root == "gcodes" and upload_info['ext'] in VALID_GCODE_EXTS:
+                        result = await self._finish_gcode_upload(upload_info)
+                    else:
+                        result = await self._finish_standard_upload(upload_info)
             except Exception:
                 try:
                     os.remove(form_args['tmp_file_path'])
@@ -1066,6 +1074,7 @@ class FileManager:
         file_path: str = web_request.get_str("path")
         return await self.delete_file(file_path)
 
+    @software_update_mutation
     async def delete_file(self, path: str) -> Dict[str, Any]:
         async with self.sync_lock:
             root, full_path = self._convert_request_path(path)

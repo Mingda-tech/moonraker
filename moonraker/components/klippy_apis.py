@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from ..utils import Sentinel
+from ..utils.software_update_gate import check_printer_request, software_update_status
 from ..common import WebRequest, APITransport, RequestType
 
 # Annotation imports
@@ -60,6 +61,9 @@ class KlippyAPI(APITransport):
             "/printer/print/pause", RequestType.POST, self._gcode_pause
         )
         self.server.register_endpoint(
+            "/server/software_update/status", RequestType.GET, self._software_update_status
+        )
+        self.server.register_endpoint(
             "/printer/print/resume", RequestType.POST, self._gcode_resume
         )
         self.server.register_endpoint(
@@ -80,6 +84,12 @@ class KlippyAPI(APITransport):
         self.server.register_event_handler(
             "server:klippy_disconnect", self._on_klippy_disconnect
         )
+
+    async def _software_update_status(self, web_request: WebRequest) -> Dict[str, Any]:
+        value = software_update_status()
+        machine = self.server.lookup_component("machine", None)
+        value["validationPending"] = machine is None or machine.validation_enabled()
+        return value
 
     def _on_klippy_disconnect(self) -> None:
         self.host_subscription.clear()
@@ -126,6 +136,7 @@ class KlippyAPI(APITransport):
                         default: Any = Sentinel.MISSING,
                         ai_preflight_checked: bool = False
                         ) -> str:
+        check_printer_request(GCODE_ENDPOINT, {"script": script})
         if not ai_preflight_checked:
             filename = self._print_filename_from_gcode(script)
             if filename is not None:
@@ -192,6 +203,7 @@ class KlippyAPI(APITransport):
         # klippy_identified, klippy_started, klippy_ready, klippy_disconnect
         # Doing so will result in "wait_started" blocking for the specified
         # timeout (default 20s) and returning False.
+        check_printer_request("print/start")
         # XXX - validate that file is on disk
         if filename[0] == '/':
             filename = filename[1:]
