@@ -5,6 +5,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 from __future__ import annotations
+import asyncio
 import logging
 import re
 from ..utils import Sentinel
@@ -158,6 +159,24 @@ class KlippyAPI(APITransport):
         value = match.group(1) if match.group(1) is not None else match.group(2)
         return value.replace('\\"', '"').replace('\\\\', '\\')
 
+    async def _lacks_foreign_object_detection(self) -> bool:
+        """Only a ready printer's object list can rule out local preflight support."""
+        if not self.klippy.is_ready():
+            return False
+        try:
+            objects = await asyncio.wait_for(self.get_object_list(default=None), 1.0)
+        except asyncio.TimeoutError:
+            return False
+        if not isinstance(objects, list) or not all(isinstance(o, str) for o in objects):
+            return False
+        names = {obj.strip().upper() for obj in objects}
+        # Inspection profiles can operate without public detection macros.
+        return "VIRTUAL_SDCARD" in names and names.isdisjoint({
+            "GCODE_MACRO AI_DETECT_FOREIGN_OBJECT",
+            "GCODE_MACRO AI_DETECT_FOREIGNBODY",
+            "AI_INSPECTION",
+        })
+
     async def _run_ai_preflight(self, filename: str) -> Dict[str, Any]:
         ai_detection: Optional[AIDetection]
         ai_detection = self.server.lookup_component("ai_detection", None)
@@ -175,6 +194,20 @@ class KlippyAPI(APITransport):
                 filename
             )
             check_result = await ai_detection.run_preflight(filename)
+        # A reachable Agent already applies the current AI and per-defect switches.
+        if (
+            check_result.get("result") == "UNAVAILABLE"
+            and check_result.get("reason") == "AI_AGENT_UNAVAILABLE"
+            and check_result.get("allowPrint") is True
+            and await self._lacks_foreign_object_detection()
+        ):
+            check_result = {
+                "protocolVersion": "AI_PLATFORM_V3",
+                "result": "SKIPPED",
+                "riskLevel": "UNKNOWN",
+                "allowPrint": True,
+                "reason": "FOREIGN_OBJECT_DISABLED",
+            }
         await self.server.send_event(
             "ai_detection:preflight_result", check_result
         )
