@@ -85,28 +85,45 @@ class SoftwareUpdateGate:
             flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
             if not self.require_root:
                 flags |= os.O_CREAT
-            fd = os.open(self.lock_path, flags, 0o660)
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise OSError("invalid shared update lock")
-            if self.require_root and info.st_uid != 0:
-                raise OSError("shared update lock is not root controlled")
-            # The root installer owns permissions; never unlink this inode.
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+            try:
+                fd = os.open(self.lock_path, flags, 0o660)
+            except FileNotFoundError:
+                # Moonraker runs unprivileged and must never create a user-owned
+                # root lock. When no root updater has initialized the shared lock
+                # on this host/boot, fall back to the maintenance marker check;
+                # a dangling symlink still fails closed.
+                if not self.require_root or os.path.lexists(self.lock_path):
+                    raise
+                fd = -1
+            if fd >= 0:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("invalid shared update lock")
+                if self.require_root and info.st_uid != 0:
+                    raise OSError("shared update lock is not root controlled")
+                # The root installer owns permissions; never unlink this inode.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
             if fd >= 0:
                 os.close(fd)
             raise ServerError(
                 "SOFTWARE_UPDATE_BUSY: cannot acquire shared software update lock", 409,
             ) from exc
+        except OSError as exc:
+            if fd >= 0:
+                os.close(fd)
+            raise ServerError(
+                "SOFTWARE_UPDATE_GATE_UNAVAILABLE: shared software update lock cannot be verified", 503,
+            ) from exc
         try:
             self.ensure_available()  # Check AFTER taking the lock.
             yield
         finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+            if fd >= 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
 
 DEFAULT_GATE = SoftwareUpdateGate()
